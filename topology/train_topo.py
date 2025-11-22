@@ -2,8 +2,8 @@ import os
 import argparse
 import wandb
 import yaml
-from topology.datasets import EdgeVertDataset, FaceEdgeDataset
-from topology.trainers import EdgeVertTrainer, FaceEdgeTrainer
+from topology.datasets import EdgeVertDataset, FaceEdgeDataset, FaceLoopDataset
+from topology.trainers import EdgeVertTrainer, FaceEdgeTrainer, FaceLoopTrainer
 
 
 def get_args_topo():
@@ -11,7 +11,7 @@ def get_args_topo():
     parser.add_argument('--name', type=str, default='furniture',
                         choices=['furniture', 'deepcad', 'abc'])
     parser.add_argument('--batch_size', type=int, default=16, help='input batch size')
-    parser.add_argument("--option", type=str, choices=['faceEdge', 'edgeVert'], default='edgeVert')
+    parser.add_argument("--option", type=str, choices=['faceEdge', 'edgeVert', 'faceLoop'], default='edgeVert')
     parser.add_argument('--train_epochs', type=int, default=2000, help='number of epochs to train for')
     parser.add_argument('--test_epochs', type=int, default=50, help='number of epochs to test model')
     parser.add_argument('--save_epochs', type=int, default=200, help='number of epochs to save model')
@@ -43,13 +43,17 @@ def main():
         train_dataset = FaceEdgeDataset(os.path.join('data_process/TopoDatasets', args.name, 'train'), args)
         val_dataset = FaceEdgeDataset(os.path.join('data_process/TopoDatasets', args.name, 'test'), args)
         topo = FaceEdgeTrainer(args, train_dataset, val_dataset)
-    else:
-        assert args.option == 'edgeVert'
+    elif args.option == 'edgeVert':
         train_dataset = EdgeVertDataset(os.path.join('data_process/TopoDatasets', args.name, 'train'), args)
         # print(train_dataset.max_seq_length, train_dataset.max_num_edge_topo)
         val_dataset = EdgeVertDataset(os.path.join('data_process/TopoDatasets', args.name, 'test'), args)
         # print(val_dataset.max_seq_length, train_dataset.max_num_edge_topo)
         topo = EdgeVertTrainer(args, train_dataset, val_dataset)
+    else:
+        # faceLoop：面环序列训练
+        train_dataset = FaceLoopDataset(os.path.join('data_process/TopoDatasets', args.name, 'train'), args)
+        val_dataset = FaceLoopDataset(os.path.join('data_process/TopoDatasets', args.name, 'test'), args)
+        topo = FaceLoopTrainer(args, train_dataset, val_dataset)
 
     # Main training loop
     print('Start training...')

@@ -455,28 +455,32 @@ def compute_face_loops_occwl(face_dict):
             inner_wires = list(wires)[1:] if len(wires) > 0 else []
             has_outer = len(wires) > 0
 
-        cnt = (1 if has_outer else 0) + len(inner_wires)
-        face_loop_count.append(cnt)
+        cnt_total = (1 if has_outer else 0) + len(inner_wires)
+        face_loop_count.append(cnt_total)
 
-        # 3) 将该面的环信息编码到序列中：
-        #   - 若 cnt==0（极少见），只写入面结束 token（type=3, count=0）
-        #   - 若 cnt>0，先写 outer（type=2, count=cnt），再写若干 inner（type=1, count=cnt），最后写面结束（type=3, count=0）
-        if cnt <= 0:
+        # 3) 将该面的环信息编码到序列中（按“类型内计数”的语义）：
+        #   - 若无环：仅写入面结束 (type=3, count=0)
+        #   - 若有外环：外环 token 记为 (type=2, count=1)
+        #   - 若有内环：每个内环 token 记为 (type=1, count=inner_cnt)，其中 inner_cnt = cnt_total - 1
+        #   - 面结束： (type=3, count=0)
+        if cnt_total <= 0:
             loop_type_seq.append(3)
             loop_count_seq.append(0)
             continue
 
+        inner_cnt = max(cnt_total - 1, 0)
+
         if has_outer:
             loop_type_seq.append(2)
-            loop_count_seq.append(cnt)
+            loop_count_seq.append(1)
         else:
-            # 非常规情况：无 outer；为保持序列一致性，仍然放置一个 outer 位（不影响计数类特征）
-            loop_type_seq.append(2)
-            loop_count_seq.append(cnt)
+            # 非常规情况：无 outer；为了序列统一，可以跳过外环位，直接内环；
+            # 此种情况极少见且不影响“有无内环/数量”的特征。
+            pass
 
-        for _ in range(cnt - 1):
+        for _ in range(inner_cnt):
             loop_type_seq.append(1)
-            loop_count_seq.append(cnt)
+            loop_count_seq.append(inner_cnt)
 
         loop_type_seq.append(3)
         loop_count_seq.append(0)

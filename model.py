@@ -2863,6 +2863,90 @@ class GraphFeatModel(nn.Module):
         return x
 
 
+class FaceLoopModel(nn.Module):
+    """
+    面环序列（type/count 双通道）自回归预测模型：
+    - type 类别：0=PAD，1=inner，2=outer，3=face_end
+    - count 类别：0=无效/结束，其余 1..max_count 表示“计数”类别
+
+    训练时使用 teacher forcing：输入为“起始 token + 序列前缀”，预测当前位（整段输出），
+    Loss 对 type 全部有效位计算；对 count 仅在 type∈{1,2} 的位置计算。
+    """
+
+    def __init__(self, max_seq_length=512, d_model=128, nhead=4, dim_feedforward=512, n_layers=4,
+                 type_classes=4, count_classes=16, use_cf=False):
+        super().__init__()
+
+        self.max_seq_length = max_seq_length
+        self.d_model = d_model
+        self.type_classes = type_classes
+        self.count_classes = count_classes
+        self.use_cf = use_cf
+
+        # 基础嵌入：type 与 count 使用独立 embedding，再与位置编码相加
+        self.type_embed = nn.Embedding(type_classes, d_model)
+        self.count_embed = nn.Embedding(count_classes, d_model)
+        self.pos_embed = nn.Embedding(max_seq_length + 1, d_model)  # 预留起始位
+
+        # 可选类别条件嵌入（与 FaceEdge/EdgeVert 的风格一致）
+        if self.use_cf:
+            self.class_embed = Embedder(11, d_model)
+
+        # 使用 TransformerEncoder + 自回归下三角 mask 实现解码（更简洁稳定）
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward)
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=n_layers)
+
+        # 双输出头：分别预测 type 与 count
+        self.type_head = nn.Linear(d_model, type_classes)
+        self.count_head = nn.Linear(d_model, count_classes)
+
+    @staticmethod
+    def _generate_square_subsequent_mask(sz, device):
+        mask = (torch.triu(torch.ones((sz, sz), device=device)) == 1).transpose(0, 1)
+        mask = mask.float().masked_fill(mask == 0, float("-inf")).masked_fill(mask == 1, float(0.0))
+        return mask
+
+    def forward(self, type_seq, count_seq, seq_mask, class_label=None):
+        """
+        Args:
+            type_seq: [batch, L]，目标序列（不含起始 token）
+            count_seq: [batch, L]
+            seq_mask: [batch, L] 的有效位（通过 utils.make_mask 还原后的布尔掩码）
+            class_label: [batch, 1]（可选）
+        Returns:
+            type_logits: [batch, L, type_classes]
+            count_logits: [batch, L, count_classes]
+        """
+
+        bsz, L = type_seq.shape
+        device = type_seq.device
+
+        # Teacher forcing：构造“起始 + 前缀”作为输入序列（起始 token 使用 0/PAD，简化实现）
+        start_type = torch.zeros((bsz, 1), dtype=type_seq.dtype, device=device)
+        start_count = torch.zeros((bsz, 1), dtype=count_seq.dtype, device=device)
+        in_type = torch.cat([start_type, type_seq[:, :-1]], dim=1)  # [b, L]
+        in_count = torch.cat([start_count, count_seq[:, :-1]], dim=1)
+
+        # 位置编码（与输入长度一致）
+        pos_ids = torch.arange(L, device=device).unsqueeze(0).expand(bsz, L)
+
+        # token 嵌入：type + count + pos（+ class）
+        emb = self.type_embed(in_type) + self.count_embed(in_count) + self.pos_embed(pos_ids)
+        if self.use_cf and class_label is not None:
+            emb = emb + self.class_embed(class_label)
+
+        # 自回归 mask（下三角）与 padding mask（外部提供的 seq_mask）
+        tgt_mask = self._generate_square_subsequent_mask(L, device=device)
+        # TransformerEncoder 期望形状为 [L, B, D]
+        out = self.transformer(emb.transpose(0, 1), mask=tgt_mask, src_key_padding_mask=~seq_mask)  # [L,B,D]
+        out = out.transpose(0, 1)  # [B,L,D]
+
+        # 双头输出
+        type_logits = self.type_head(out)
+        count_logits = self.count_head(out)
+        return type_logits, count_logits
+
+
 class TopoEncoder(nn.Module):
     def __init__(self, input_dim=16, d_model=256, num_head=4, dim_feedforward=256, dropout=0.1, n_layers=4):
         super().__init__()

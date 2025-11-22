@@ -58,6 +58,36 @@ def assign_idx(faceEdge_adj, edgeFace_adj, edgeVert_adj, fef_adj):
     return faceEdge_adj, edgeFace_adj, edgeVert_adj, fef_adj
 
 
+def build_loop_sequences_from_counts(face_loop_count):
+    """
+    输入每个面的环总数（outer+inner），构造“全局面环序列”：
+    - type：0=PAD, 1=inner, 2=outer, 3=face_end
+    - count 语义（按类型内计数）：
+      * outer：count=1
+      * inner：count=该面的内环数量（即总环数-1）
+      * face_end：count=0
+    """
+    type_seq = []
+    count_seq = []
+    for cnt in face_loop_count:
+        if cnt <= 0:
+            type_seq.append(3)
+            count_seq.append(0)
+            continue
+        inner_cnt = max(int(cnt) - 1, 0)
+        # outer（固定 1）
+        type_seq.append(2)
+        count_seq.append(1)
+        # inner(s)（固定为内环数量）
+        for _ in range(inner_cnt):
+            type_seq.append(1)
+            count_seq.append(inner_cnt)
+        # face end
+        type_seq.append(3)
+        count_seq.append(0)
+    return np.array(type_seq, dtype=np.int32), np.array(count_seq, dtype=np.int32)
+
+
 def compute_topoSeq(faceEdge_adj, edgeVert_adj):
 
     nv = edgeVert_adj.max() + 1
@@ -168,6 +198,18 @@ def create_topo_datasets(data_type='train', option='deepcad'):
             data['edgeVert_adj'] = edgeVert_adj
             data['fef_adj'] = fef_adj
 
+            # 若上游 pkl 含有面环统计，则对齐新的面顺序并生成“面环序列”
+            if 'face_loop_count' in datas:
+                # 与 assign_idx 中相同的面排序（按每面边数）
+                num_edges_per_face = np.array([len(edges) for edges in datas['faceEdge_adj']])
+                sorted_face_ids = np.argsort(num_edges_per_face)
+                # 重排环统计
+                face_loop_cnt = np.array(datas['face_loop_count'])[sorted_face_ids]
+                loop_type_seq, loop_count_seq = build_loop_sequences_from_counts(face_loop_cnt)
+                data['face_loop_count'] = face_loop_cnt.astype(np.int32)
+                data['loop_type_seq'] = loop_type_seq
+                data['loop_count_seq'] = loop_count_seq
+
             os.makedirs(os.path.join('data_process/TopoDatasets/furniture', data_type), exist_ok=True)
             with open(os.path.join('data_process/TopoDatasets/furniture', data_type, data['name'] + '.pkl'), 'wb') as f:
                 pickle.dump(data, f)
@@ -187,6 +229,15 @@ def create_topo_datasets(data_type='train', option='deepcad'):
             data['edgeVert_adj'] = edgeVert_adj
             data['fef_adj'] = fef_adj
             data['pc'] = datas['pc']
+
+            if 'face_loop_count' in datas:
+                num_edges_per_face = np.array([len(edges) for edges in datas['faceEdge_adj']])
+                sorted_face_ids = np.argsort(num_edges_per_face)
+                face_loop_cnt = np.array(datas['face_loop_count'])[sorted_face_ids]
+                loop_type_seq, loop_count_seq = build_loop_sequences_from_counts(face_loop_cnt)
+                data['face_loop_count'] = face_loop_cnt.astype(np.int32)
+                data['loop_type_seq'] = loop_type_seq
+                data['loop_count_seq'] = loop_count_seq
 
             os.makedirs(os.path.join('data_process/TopoDatasets/deepcad', data_type, path.split('/')[-2]), exist_ok=True)
             with open(os.path.join('data_process/TopoDatasets/deepcad', data_type,  path.split('/')[-2], data['name']+'.pkl'), 'wb') as f:
@@ -208,6 +259,15 @@ def create_topo_datasets(data_type='train', option='deepcad'):
             data['edgeVert_adj'] = edgeVert_adj
             data['fef_adj'] = fef_adj
 
+            if 'face_loop_count' in datas:
+                num_edges_per_face = np.array([len(edges) for edges in datas['faceEdge_adj']])
+                sorted_face_ids = np.argsort(num_edges_per_face)
+                face_loop_cnt = np.array(datas['face_loop_count'])[sorted_face_ids]
+                loop_type_seq, loop_count_seq = build_loop_sequences_from_counts(face_loop_cnt)
+                data['face_loop_count'] = face_loop_cnt.astype(np.int32)
+                data['loop_type_seq'] = loop_type_seq
+                data['loop_count_seq'] = loop_count_seq
+
             os.makedirs(os.path.join('data_process/TopoDatasets/abc', data_type, path.split('/')[-2]), exist_ok=True)
             with open(os.path.join('data_process/TopoDatasets/abc', data_type,  path.split('/')[-2], data['name']+'.pkl'), 'wb') as f:
                 pickle.dump(data, f)
@@ -226,6 +286,61 @@ def create_topo_datasets(data_type='train', option='deepcad'):
         valid += create(file)
 
     print(valid)
+
+
+class FaceLoopDataset(torch.utils.data.Dataset):
+    def __init__(self, path, args):
+        self.data = load_data_with_prefix(path, '.pkl')
+        self.max_seq_length = args.max_seq_length
+        self.use_cf = getattr(args, 'use_cf', False)
+
+        # 统计 count 类别上界（max_count），用于后续模型输出头维度
+        max_cnt = 0
+        for file in self.data:
+            with open(file, 'rb') as f:
+                d = pickle.load(f)
+            if 'face_loop_count' in d:
+                arr = np.array(d['face_loop_count'])
+                if arr.size > 0:
+                    max_cnt = max(max_cnt, int(arr.max()))
+            elif 'loop_count_seq' in d:
+                arr = np.array(d['loop_count_seq'])
+                if arr.size > 0:
+                    max_cnt = max(max_cnt, int(arr.max()))
+        self.count_classes = max_cnt + 1  # 包含 0（PAD/结束）
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, idx):
+        with open(self.data[idx], 'rb') as f:
+            d = pickle.load(f)
+
+        # 读取面环序列，若不存在则置为空序列
+        type_seq = np.array(d.get('loop_type_seq', []), dtype=np.int32)
+        count_seq = np.array(d.get('loop_count_seq', []), dtype=np.int32)
+
+        # 序列 padding
+        type_seq, type_mask = pad_zero(type_seq, max_len=self.max_seq_length)
+        count_seq, _ = pad_zero(count_seq, max_len=self.max_seq_length)
+
+        # 将布尔 mask 压缩成长度值，和现有流水线一致（后续用 make_mask 还原）
+        seq_mask = type_mask.sum(keepdims=True)
+
+        if self.use_cf and 'name' in d:
+            data_class = text2int.get(d['name'].split('_')[0], 0) + 1
+            return (
+                torch.from_numpy(type_seq),
+                torch.from_numpy(count_seq),
+                torch.from_numpy(seq_mask),
+                torch.LongTensor([data_class])
+            )
+        else:
+            return (
+                torch.from_numpy(type_seq),
+                torch.from_numpy(count_seq),
+                torch.from_numpy(seq_mask)
+            )
 
 
 class EdgeVertDataset(torch.utils.data.Dataset):
