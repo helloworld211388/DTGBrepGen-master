@@ -1,0 +1,802 @@
+import os
+import pickle
+import argparse
+from tqdm import tqdm
+from multiprocessing.pool import Pool
+from occwl.io import load_step
+import json
+import concurrent.futures
+from multiprocessing import Process, Queue
+import numpy as np
+from occwl.uvgrid import ugrid, uvgrid
+from occwl.compound import Compound
+from occwl.solid import Solid
+from occwl.shell import Shell
+from occwl.entity_mapper import EntityMapper
+from OCC.Core.gp import gp_Pnt
+from OCC.Core.TColgp import TColgp_Array2OfPnt, TColgp_Array1OfPnt
+from OCC.Core.GeomAPI import GeomAPI_PointsToBSplineSurface, GeomAPI_PointsToBSpline
+from OCC.Core.GeomAbs import GeomAbs_C2
+from OCC.Core.BRepTools import breptools_OuterWire
+from utils import load_data_with_prefix
+from functools import partial
+from threading import Thread
+from concurrent.futures import ProcessPoolExecutor
+
+# To speed up processing, define maximum threshold
+MAX_FACE = 70
+
+
+def process_with_timeout(func, arg, timeout=2):
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        future = executor.submit(func, arg)
+        try:
+            result = future.result(timeout=timeout)
+            return result
+        except concurrent.futures.TimeoutError:
+            return 0
+
+
+def load_step_with_timeout(step_path, timeout=2):
+    def _load_step(path, queue):
+        try:
+            result = load_step(path)
+            queue.put(result)
+        except Exception as e:
+            queue.put(e)
+
+    queue = Queue()
+    thread = Thread(target=_load_step, args=(step_path, queue))
+    thread.daemon = True
+    thread.start()
+    thread.join(timeout)
+
+    if thread.is_alive():
+        return None
+
+    if queue.empty():
+        return None
+
+    result = queue.get()
+    if isinstance(result, Exception):
+        raise result
+    return result
+
+
+def normalize(face_pnts, edge_pnts, corner_pnts):
+    """
+    Various levels of normalization
+    """
+    # Global normalization to -1~1
+    total_points = np.array(face_pnts).reshape(-1, 3)
+    min_vals = np.min(total_points, axis=0)
+    max_vals = np.max(total_points, axis=0)
+    global_offset = min_vals + (max_vals - min_vals) / 2
+    global_scale = max(max_vals - min_vals)
+    assert global_scale != 0, 'scale is zero'
+
+    faces_wcs, edges_wcs, faces_ncs, edges_ncs = [], [], [], []
+
+    # Normalize corner
+    corner_wcs = (corner_pnts - global_offset[np.newaxis, :]) / (global_scale * 0.5)
+
+    # Normalize surface
+    for face_pnt in face_pnts:
+        # Normalize CAD to WCS
+        face_pnt_wcs = (face_pnt - global_offset[np.newaxis, np.newaxis, :]) / (global_scale * 0.5)
+        faces_wcs.append(face_pnt_wcs)
+        # Normalize Surface to NCS
+        min_vals = np.min(face_pnt_wcs.reshape(-1, 3), axis=0)
+        max_vals = np.max(face_pnt_wcs.reshape(-1, 3), axis=0)
+        local_offset = min_vals + (max_vals - min_vals) / 2
+        local_scale = max(max_vals - min_vals)
+        pnt_ncs = (face_pnt_wcs - local_offset[np.newaxis, np.newaxis, :]) / (local_scale * 0.5)
+        faces_ncs.append(pnt_ncs)
+
+    # Normalize edge
+    for edge_pnt in edge_pnts:
+        # Normalize CAD to WCS
+        edge_pnt_wcs = (edge_pnt - global_offset[np.newaxis, :]) / (global_scale * 0.5)
+        edges_wcs.append(edge_pnt_wcs)
+        # Normalize Edge to NCS
+        min_vals = np.min(edge_pnt_wcs.reshape(-1, 3), axis=0)
+        max_vals = np.max(edge_pnt_wcs.reshape(-1, 3), axis=0)
+        local_offset = min_vals + (max_vals - min_vals) / 2
+        local_scale = max(max_vals - min_vals)
+        pnt_ncs = (edge_pnt_wcs - local_offset) / (local_scale * 0.5)
+        edges_ncs.append(pnt_ncs)
+        assert local_scale != 0, 'scale is zero'
+
+    faces_wcs = np.stack(faces_wcs)
+    faces_ncs = np.stack(faces_ncs)
+    edges_wcs = np.stack(edges_wcs)
+    edges_ncs = np.stack(edges_ncs)
+
+    return faces_wcs, edges_wcs, faces_ncs, edges_ncs, corner_wcs
+
+
+def get_bbox(point_cloud):
+    """
+    Get the tighest fitting 3D bounding box giving a set of points (axis-aligned)
+    """
+    # Find the minimum and maximum coordinates along each axis
+    min_x = np.min(point_cloud[:, 0])
+    max_x = np.max(point_cloud[:, 0])
+
+    min_y = np.min(point_cloud[:, 1])
+    max_y = np.max(point_cloud[:, 1])
+
+    min_z = np.min(point_cloud[:, 2])
+    max_z = np.max(point_cloud[:, 2])
+
+    # Create the 3D bounding box using the min and max values
+    min_point = np.array([min_x, min_y, min_z])
+    max_point = np.array([max_x, max_y, max_z])
+    return min_point, max_point
+
+
+def load_steps(root_dir):
+    """
+    Recursively searches through a given parent directory and its subdirectories
+    to find the paths of all Furniture STEP files.
+
+    Args:
+    - root_dir (str): Path to the root directory where the search begins.
+
+    Returns:
+    - data_files [str]: A list containing the paths to all STEP parent directory
+    """
+    data_files = []
+    # Walk through the directory tree starting from the root folder
+    for root, dirs, files in os.walk(root_dir):
+        for filename in files:
+            # Check if the file ends with the specified prefix
+            if filename.endswith('.step'):
+                file_path = os.path.join(root, filename)
+                data_files.append(file_path)
+    return data_files
+
+
+def extract_primitive(solid):
+    """
+    Extract all primitive information from splitted solid
+
+    Args:
+    - solid (occwl.Solid): A single b-rep solid in occwl format
+
+    Returns:
+    - face_pnts (N x 32 x 32 x 3): Sampled uv-grid points on the bounded surface region (face)
+    - edge_pnts (M x 32 x 3): Sampled u-grid points on the bounded curve region (edge)
+    - edge_corner_pnts (M x 2 x 3): Start & end vertices per edge
+    - edgeFace_IncM (M x 2): Edge-Face incident matrix, every edge is connected to two face IDs
+    - faceEdge_IncM: A list of N sublist, where each sublist represents the adjacent edge IDs to a face
+    """
+    assert isinstance(solid, Solid)
+
+    # Retrieve face, edge geometry and face-edge adjacency
+    face_dict, edge_dict, edgeFace_IncM = face_edge_adj(solid)
+
+    # Skip unused index key, and update the adj
+    face_dict, face_map = update_mapping(face_dict)
+    edge_dict, edge_map = update_mapping(edge_dict)
+    edgeFace_IncM_update = {}
+    for key, value in edgeFace_IncM.items():
+        new_face_indices = [face_map[x] for x in value]
+        edgeFace_IncM_update[edge_map[key]] = new_face_indices
+    edgeFace_IncM = edgeFace_IncM_update
+
+    # Face-edge adj
+    num_faces = len(face_dict)
+    edgeFace_IncM = np.stack([x for x in edgeFace_IncM.values()])
+    faceEdge_IncM = []
+    for face_idx in range(num_faces):
+        face_edges, _ = np.where(edgeFace_IncM == face_idx)
+        faceEdge_IncM.append(face_edges)
+
+    # Sample uv-grid from surface (32x32)
+    graph_face_feat = {}
+    for face_idx, face_feature in face_dict.items():
+        _, face = face_feature
+        points = uvgrid(
+            face, method="point", num_u=32, num_v=32
+        )
+        visibility_status = uvgrid(
+            face, method="visibility_status", num_u=32, num_v=32
+        )
+        mask = np.logical_or(visibility_status == 0, visibility_status == 2)  # 0: Inside, 1: Outside, 2: On boundary
+        # Concatenate channel-wise to form face feature tensor
+        face_feat = np.concatenate((points, mask), axis=-1)
+        graph_face_feat[face_idx] = face_feat
+    face_pnts = np.stack([x for x in graph_face_feat.values()])[:, :, :, :3]
+
+    # sample u-grid from curve (1x32)
+    graph_edge_feat = {}
+    graph_corner_feat = {}
+    for edge_idx, edge in edge_dict.items():
+        points = ugrid(edge, method="point", num_u=32)
+        graph_edge_feat[edge_idx] = points
+        #### edge corners as start/end vertex ###
+        v_start = points[0]
+        v_end = points[-1]
+        graph_corner_feat[edge_idx] = (v_start, v_end)
+    edge_pnts = np.stack([x for x in graph_edge_feat.values()])
+    edge_corner_pnts = np.stack([x for x in graph_corner_feat.values()])
+
+    return [face_pnts, edge_pnts, edge_corner_pnts, edgeFace_IncM, faceEdge_IncM]
+
+
+def update_mapping(data_dict):
+    """
+    Remove unused key index from data dictionary.
+    """
+    dict_new = {}
+    mapping = {}
+    max_idx = max(data_dict.keys())
+    skipped_indices = np.array(sorted(list(set(np.arange(max_idx)) - set(data_dict.keys()))))
+    for idx, value in data_dict.items():
+        skips = (skipped_indices < idx).sum()
+        idx_new = idx - skips
+        dict_new[idx_new] = value
+        mapping[idx] = idx_new
+    return dict_new, mapping
+
+
+def face_edge_adj(shape):
+    """
+    *** COPY AND MODIFIED FROM THE ORIGINAL OCCWL SOURCE CODE ***
+    Extract face/edge geometry and create a face-edge adjacency
+    graph from the given shape (Solid or Compound)
+
+    Args:
+    - shape (Shell, Solid, or Compound): Shape
+
+    Returns:
+    - face_dict: Dictionary of occwl faces, with face ID as the key
+    - edge_dict: Dictionary of occwl edges, with edge ID as the key
+    - edgeFace_IncM: Edge ID as the key, Adjacent faces ID as the value
+    """
+    assert isinstance(shape, (Shell, Solid, Compound))
+    mapper = EntityMapper(shape)
+
+    ### Faces ###
+    face_dict = {}
+    for face in shape.faces():
+        face_idx = mapper.face_index(face)
+        face_dict[face_idx] = (face.surface_type(), face)
+
+    ### Edges and IncidenceMat ###
+    edgeFace_IncM = {}
+    edge_dict = {}
+    for edge in shape.edges():
+        if not edge.has_curve():
+            continue
+
+        connected_faces = list(shape.faces_from_edge(edge))
+        if len(connected_faces) == 2 and not edge.seam(connected_faces[0]) and not edge.seam(connected_faces[1]):
+            left_face, right_face = edge.find_left_and_right_faces(connected_faces)
+            if left_face is None or right_face is None:
+                continue
+            edge_idx = mapper.edge_index(edge)
+            edge_dict[edge_idx] = edge
+            left_index = mapper.face_index(left_face)
+            right_index = mapper.face_index(right_face)
+
+            if edge_idx in edgeFace_IncM:
+                edgeFace_IncM[edge_idx] += [left_index, right_index]
+            else:
+                edgeFace_IncM[edge_idx] = [left_index, right_index]
+        else:
+            pass  # ignore seam
+
+    return face_dict, edge_dict, edgeFace_IncM
+
+
+def parse_solid(solid):
+    """
+    Parse the surface, curve, face, edge, vertex in a CAD solid.
+
+    Args:
+    - solid (occwl.solid): A single brep solid in occwl data format.
+
+    Returns:
+    - data: A dictionary containing all parsed data
+    """
+    assert isinstance(solid, Solid)
+
+    # Split closed surface and closed curve to halve
+    solid = solid.split_all_closed_faces(num_splits=2)
+    solid = solid.split_all_closed_edges(num_splits=2)
+
+    if len(list(solid.faces())) > MAX_FACE:
+        return None
+
+    # Extract all B-rep primitives and their adjacency information
+    face_pnts, edge_pnts, edge_corner_pnts, edgeFace_IncM, faceEdge_IncM = extract_primitive(solid)
+
+    # Normalize the CAD model
+    faces_wcs, edges_wcs, faces_ncs, edges_ncs, corner_wcs = normalize(face_pnts, edge_pnts, edge_corner_pnts)
+
+    # Remove duplicate and merge corners
+    corner_wcs = np.round(corner_wcs, 4)
+    corner_unique = []
+    for corner_pnt in corner_wcs.reshape(-1, 3):
+        if len(corner_unique) == 0:
+            corner_unique = corner_pnt.reshape(1, 3)
+        else:
+            # Check if it exists or not
+            exists = np.any(np.all(corner_unique == corner_pnt, axis=1))
+            if exists:
+                continue
+            else:
+                corner_unique = np.concatenate([corner_unique, corner_pnt.reshape(1, 3)], 0)
+
+    # Edge-corner adjacency
+    edgeVert_IncM = []
+    for edge_corner in corner_wcs:
+        start_corner_idx = np.where((corner_unique == edge_corner[0]).all(axis=1))[0].item()
+        end_corner_idx = np.where((corner_unique == edge_corner[1]).all(axis=1))[0].item()
+        edgeVert_IncM.append([start_corner_idx, end_corner_idx])
+    edgeVert_IncM = np.array(edgeVert_IncM)
+
+    # ==================== 基于 OCC/occwl 的环提取 ====================
+    # 说明：直接利用 breptools_OuterWire + occwl_face.wires() 获取每个面的环数
+    # 输出三个字段：每面环数量、以及全局面环序列（type/count，面结束 count=0）
+    face_loop_count, loop_type_seq, loop_count_seq = compute_face_loops_occwl(face_dict)
+
+    # Surface global bbox
+    face_bboxes = []
+    for pnts in faces_wcs:
+        min_point, max_point = get_bbox(pnts.reshape(-1, 3))
+        face_bboxes.append(np.concatenate([min_point, max_point]))
+    face_bboxes = np.vstack(face_bboxes)
+
+    # Edge global bbox
+    edge_bboxes = []
+    for pnts in edges_wcs:
+        min_point, max_point = get_bbox(pnts.reshape(-1, 3))
+        edge_bboxes.append(np.concatenate([min_point, max_point]))
+    edge_bboxes = np.vstack(edge_bboxes)
+
+    # Convert to float32 to save space
+    data = {
+        'face_wcs': faces_wcs.astype(np.float32),
+        'edge_wcs': edges_wcs.astype(np.float32),
+        'face_ncs': faces_ncs.astype(np.float32),
+        'edge_ncs': edges_ncs.astype(np.float32),
+        'corner_wcs': corner_wcs.astype(np.float32),
+        'edgeFace_adj': edgeFace_IncM,
+        'edgeVert_adj': edgeVert_IncM,
+        'faceEdge_adj': faceEdge_IncM,
+        'face_bbox_wcs': face_bboxes.astype(np.float32),
+        'edge_bbox_wcs': edge_bboxes.astype(np.float32),
+        'vert_wcs': corner_unique.astype(np.float32),
+        # ==================== 新增的环相关字段 ====================
+        # 每个面的环总数（outer+inner）
+        'face_loop_count': face_loop_count.astype(np.int32),
+        # 全局“面环序列”的类型通道（0=PAD, 1=内环, 2=外环, 3=面结束）
+        'loop_type_seq': loop_type_seq.astype(np.int32),
+        # 全局“面环序列”的数量通道（面结束处 count=0，其余处为当前面的总环数）
+        'loop_count_seq': loop_count_seq.astype(np.int32),
+    }
+
+    return data
+
+
+def count_fef_adj(face_edge):
+    """
+    Calculate the number of common edges between two adjacent faces
+
+    Args:
+    - face_edge (list): Face-Edge List
+
+    Returns:
+    - fef_adj (numpy.ndarray): Number of common edges between any paired faces
+    """
+    num_faces = len(face_edge)
+    fef_adj = np.zeros((num_faces, num_faces), dtype=int)
+    face_edge_sets = [set(fe) for fe in face_edge]
+    for i in range(num_faces):
+        for j in range(i + 1, num_faces):
+            common_elements = face_edge_sets[i].intersection(face_edge_sets[j])
+            common_count = len(common_elements)
+            fef_adj[i, j] = common_count
+            fef_adj[j, i] = common_count
+
+    return fef_adj
+
+
+def compute_face_loops_occwl(face_dict):
+    """
+    使用 OCC/occwl 直接提取每个面的环信息（外环与内环），并构造全局的面环序列。
+
+    参数：
+    - face_dict: {face_idx: (surface_type, occwl_face)}，来自 face_edge_adj()，在 re-mapping 后的索引空间
+
+    返回：
+    - face_loop_count: np.ndarray[int]，长度为 nf，每个面包含的环总数（外环 + 内环）
+    - loop_type_seq: np.ndarray[int]，全局“面环序列”的类型通道（0=PAD, 1=内环, 2=外环, 3=面结束）
+    - loop_count_seq: np.ndarray[int]，全局“面环序列”的数量通道（面结束处 count=0，其余位置为当前面总环数）
+    """
+
+    face_loop_count = []
+    loop_type_seq = []
+    loop_count_seq = []
+
+    # 逐面处理，face_idx 保证与 faceEdge/edgeFace 映射后的索引一致
+    nf = len(face_dict)
+    for face_idx in range(nf):
+        _, occwl_face = face_dict[face_idx]
+
+        # 1) 直接通过 API 获取该面的外环（Outer Wire）
+        try:
+            topo_face = occwl_face.topods_face() if hasattr(occwl_face, 'topods_face') else occwl_face.topods_shape()
+            outer_topo_wire = breptools_OuterWire(topo_face)
+        except Exception:
+            outer_topo_wire = None
+
+        # 2) 获取该面的所有环（occwl 的 wires() 会返回每个 Wire 的封装对象）
+        wires = occwl_face.wires()
+
+        # 2.1) 基于 OuterWire 区分内外环（若 API 不可用/异常，退化为仅统计数量）
+        inner_wires = []
+        has_outer = False
+        if outer_topo_wire is not None and not outer_topo_wire.IsNull():
+            for w in wires:
+                try:
+                    if w.topods_shape().IsSame(outer_topo_wire):
+                        has_outer = True
+                    else:
+                        inner_wires.append(w)
+                except Exception:
+                    # 防御式处理：若某个 wire 无法比较，则按 inner 计，不影响“是否存在内环/环数”的特征
+                    inner_wires.append(w)
+        else:
+            # 若拿不到 OuterWire，则无法可靠区分；此时只保留数量级统计
+            inner_wires = list(wires)[1:] if len(wires) > 0 else []
+            has_outer = len(wires) > 0
+
+        cnt = (1 if has_outer else 0) + len(inner_wires)
+        face_loop_count.append(cnt)
+
+        # 3) 将该面的环信息编码到序列中：
+        #   - 若 cnt==0（极少见），只写入面结束 token（type=3, count=0）
+        #   - 若 cnt>0，先写 outer（type=2, count=cnt），再写若干 inner（type=1, count=cnt），最后写面结束（type=3, count=0）
+        if cnt <= 0:
+            loop_type_seq.append(3)
+            loop_count_seq.append(0)
+            continue
+
+        if has_outer:
+            loop_type_seq.append(2)
+            loop_count_seq.append(cnt)
+        else:
+            # 非常规情况：无 outer；为保持序列一致性，仍然放置一个 outer 位（不影响计数类特征）
+            loop_type_seq.append(2)
+            loop_count_seq.append(cnt)
+
+        for _ in range(cnt - 1):
+            loop_type_seq.append(1)
+            loop_count_seq.append(cnt)
+
+        loop_type_seq.append(3)
+        loop_count_seq.append(0)
+
+    return (
+        np.array(face_loop_count, dtype=np.int32),
+        np.array(loop_type_seq, dtype=np.int32),
+        np.array(loop_count_seq, dtype=np.int32),
+    )
+
+
+def process(step_folder, print_error=False, option='deepcad'):
+    """
+    Helper function to load step files and process in parallel
+
+    Args:
+    - step_folder (str): Path to the STEP parent-folder
+    Returns:
+    - Complete status: Valid (1) / Non-valid (0).
+    """
+
+    try:
+
+        # Load cad data
+        assert step_folder.endswith('.step')
+        step_path = step_folder
+
+        # Check single solid
+        cad_solid = load_step(step_path)
+
+        if len(cad_solid) != 1:
+            if print_error:
+                print('Skipping multi solids...')
+            return 0
+
+        # Start data parsing
+        data = parse_solid(cad_solid[0])
+        if data is None:
+            if print_error:
+                print('Exceeding threshold...')
+            return 0  # number of faces or edges exceed pre-determined threshold
+
+        # Save the parsed result
+        if option == 'furniture':
+            data_uid = step_path.split('/')[-2] + '_' + step_path.split('/')[-1]
+            sub_folder = step_path.split('/')[-3]
+        elif option == 'deepcad':
+            data_uid = os.path.basename(step_path)
+            sub_folder = step_path.split('/')[-2]
+        else:
+            assert option == 'abc'
+            data_uid = os.path.basename(step_path)
+            sub_folder = step_path.split('/')[-2]
+
+        if data_uid.endswith('.step'):
+            data_uid = data_uid[:-5]  # furniture avoid .step
+
+        data['uid'] = data_uid
+        save_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), OUTPUT, sub_folder)
+        if not os.path.exists(save_folder):
+            os.makedirs(save_folder)
+
+        fef_adj = count_fef_adj(data['faceEdge_adj'])
+        data['fef_adj'] = fef_adj
+
+        nv = data['vert_wcs'].shape[0]
+        vertex_edge_dict = {i: [] for i in range(nv)}
+        for edge_id, (v1, v2) in enumerate(data['edgeVert_adj']):
+            vertex_edge_dict[v1].append(edge_id)
+            vertex_edge_dict[v2].append(edge_id)
+
+        vertex_edge = [vertex_edge_dict[i] for i in range(nv)]  # list[[edge_1, edge_2,...],...]
+        # list[[face_1, face_2,...], ...]
+        vertexFace = [np.unique(data['edgeFace_adj'][i].reshape(-1)).tolist() for i in vertex_edge]
+        data['vertFace_adj'] = vertexFace
+
+        data = bspline_fitting_local(data)
+
+        save_path = os.path.join(save_folder, data['uid'] + '.pkl')
+        with open(save_path, "wb") as tf:
+            pickle.dump(data, tf)
+
+        return 1
+
+    except Exception as e:
+        print('not saving due to error...')
+        return 0
+
+
+def bspline_fitting_local(data):
+
+    # Fitting surface
+    try:
+        face_ncs = data['face_ncs']    # nf*32*32*3
+        face_ctrs = []
+        for points in face_ncs:
+            num_u_points, num_v_points = 32, 32
+            uv_points_array = TColgp_Array2OfPnt(1, num_u_points, 1, num_v_points)
+            for u_index in range(1, num_u_points + 1):
+                for v_index in range(1, num_v_points + 1):
+                    pt = points[u_index - 1, v_index - 1]
+                    point_3d = gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2]))
+                    uv_points_array.SetValue(u_index, v_index, point_3d)
+            approx_face = GeomAPI_PointsToBSplineSurface(uv_points_array, 3, 3, GeomAbs_C2, 5e-2).Surface()
+            num_u_poles = approx_face.NbUPoles()
+            num_v_poles = approx_face.NbVPoles()
+            control_points = np.zeros((num_u_poles * num_v_poles, 3))
+            assert approx_face.UDegree() == approx_face.VDegree() == 3
+            assert num_u_poles == num_v_poles == 4
+            assert (not approx_face.IsUPeriodic() and not approx_face.IsVPeriodic() and not approx_face.IsVRational()
+                    and not approx_face.IsVPeriodic())
+            poles = approx_face.Poles()
+            idx = 0
+            for u in range(1, num_u_poles + 1):
+                for v in range(1, num_v_poles + 1):
+                    point = poles.Value(u, v)
+                    control_points[idx, :] = [point.X(), point.Y(), point.Z()]
+                    idx += 1
+            face_ctrs.append(control_points)
+        face_ctrs = np.stack(face_ctrs)    # nf*16*3
+        data['face_ctrs'] = face_ctrs
+    except Exception as e:
+        data['face_ctrs'] = None
+
+    try:
+        edge_ncs = data['edge_ncs']  # ne*32*3
+        edge_ctrs = []
+        for points in edge_ncs:
+            num_u_points = 32
+            u_points_array = TColgp_Array1OfPnt(1, num_u_points)
+            for u_index in range(1, num_u_points + 1):
+                pt = points[u_index - 1]
+                point_2d = gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2]))
+                u_points_array.SetValue(u_index, point_2d)
+            try:
+                approx_edge = GeomAPI_PointsToBSpline(u_points_array, 3, 3, GeomAbs_C2, 5e-3).Curve()
+            except Exception as e:
+                print('high precision failed, trying mid precision...')
+                try:
+                    approx_edge = GeomAPI_PointsToBSpline(u_points_array, 3, 3, GeomAbs_C2, 8e-3).Curve()
+                except Exception as e:
+                    print('mid precision failed, trying low precision...')
+                    approx_edge = GeomAPI_PointsToBSpline(u_points_array, 3, 3, GeomAbs_C2, 5e-2).Curve()
+            num_poles = approx_edge.NbPoles()
+            assert approx_edge.Degree() == 3
+            assert num_poles == 4
+            assert not approx_edge.IsPeriodic() and not approx_edge.IsRational()
+            control_points = np.zeros((num_poles, 3))
+            poles = approx_edge.Poles()
+            for i in range(1, num_poles + 1):
+                point = poles.Value(i)
+                control_points[i - 1, :] = [point.X(), point.Y(), point.Z()]
+            edge_ctrs.append(control_points)
+        edge_ctrs = np.stack(edge_ctrs)  # nf*16*3
+        data['edge_ctrs'] = edge_ctrs
+    except Exception as e:
+        data['edge_ctrs'] = None
+
+    return data
+
+
+def count_bspline_degree():
+    from OCC.Core.STEPControl import STEPControl_Reader
+    from OCC.Core.TopExp import TopExp_Explorer
+    from OCC.Core.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCC.Core.BRep import BRep_Tool
+    from OCC.Core.Geom import Geom_BSplineCurve, Geom_BSplineSurface
+    from OCC.Core.TopoDS import topods
+    from OCC.Core.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve
+    from OCC.Core.GeomAbs import (
+        GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone,
+        GeomAbs_Sphere, GeomAbs_Torus, GeomAbs_BezierSurface,
+        GeomAbs_BSplineSurface, GeomAbs_SurfaceOfRevolution,
+        GeomAbs_SurfaceOfExtrusion, GeomAbs_OffsetSurface,
+        GeomAbs_OtherSurface, GeomAbs_BSplineCurve
+    )
+
+    files = load_data_with_prefix('/home/jing/Datasets/DeepCAD', 'step')[:10000]
+    total_curve = 0
+    total_surf = 0
+    high_curve = 0
+    high_surf = 0
+
+    for file in tqdm(files):
+        try:
+            cad_solid = load_step(file)
+            solid = cad_solid[0]
+            solid = solid.split_all_closed_faces(num_splits=2)
+            solid = solid.split_all_closed_edges(num_splits=2)
+            if len(list(solid.faces())) > MAX_FACE:
+                continue
+        except Exception as e:
+            continue
+        if len(cad_solid) != 1:
+            continue
+
+        reader = STEPControl_Reader()
+        status = reader.ReadFile(file)
+        if status == 1:
+            reader.TransferRoots()
+            shape = reader.OneShape()
+        else:
+            continue
+
+        # 遍历所有边
+        edge_explorer = TopExp_Explorer(shape, TopAbs_EDGE)
+        while edge_explorer.More():
+            edge = topods.Edge(edge_explorer.Current())
+            curve_handle, _, _ = BRep_Tool.Curve(edge)
+            if curve_handle is not None:
+                curve = Geom_BSplineCurve.DownCast(curve_handle)
+                if curve is not None:
+                    total_curve += 1
+                    if curve.Degree() > 3:
+                        high_curve += 1
+            edge_explorer.Next()
+
+        # 遍历所有面
+        # face_explorer = TopExp_Explorer(shape, TopAbs_FACE)
+        # while face_explorer.More():
+        #     face = topods.Face(face_explorer.Current())
+        #     surf_handle = BRep_Tool.Surface(face)
+        #     if surf_handle is not None:
+        #         surf = Geom_BSplineSurface.DownCast(surf_handle)
+        #         if surf is not None:
+        #             total_surf += 1
+        #             if surf.UDegree() > 3 or surf.VDegree() > 3:
+        #                 high_surf += 1
+        #     face_explorer.Next()
+
+    print("curve:", total_curve, high_curve, "surf:", total_surf, high_surf, )
+
+
+def sample_pc():
+    import trimesh
+
+    pkl_files = load_data_with_prefix('/home/jing/PythonProjects/BrepGDM/data_process/GeomDatasets/deepcad_parsed/', 'pkl')
+    for pkl in tqdm(pkl_files):
+        with open(pkl, 'rb') as f:
+            data = pickle.load(f)
+        names = pkl.split('/')
+        stl_path = os.path.join('/home/jing/Datasets/DeepCAD_Stl/', names[-2], names[-1][:-4]+'.stl')
+        mesh = trimesh.load(stl_path)
+        points, _ = trimesh.sample.sample_surface(mesh, 2000)
+        data['pc'] = np.array(points)
+        with open(pkl, 'wb') as f:
+            pickle.dump(data, f)
+
+
+def main():
+    files = load_data_with_prefix('data_process/GeomDatasets/furniture_parsed', 'pkl')
+    for file in tqdm(files):
+        with open(file, 'rb') as f:
+            data = pickle.load(f)
+        data = bspline_fitting_local(data)
+        with open(file, 'wb') as f:
+            pickle.dump(data, f)
+
+
+if __name__ == '__main__':
+    # parser = argparse.ArgumentParser()
+    # parser.add_argument("--input", type=str, default='/home/jing/Datasets/DeepCAD', help="Data folder path")
+    # parser.add_argument("--option", type=str, choices=['abc', 'deepcad', 'furniture'], default='deepcad',
+    #                     help="Choose between dataset option [abc/deepcad/furniture]")
+    # parser.add_argument("--interval", type=int, help="Data range index, only required for abc/deepcad")
+    # args = parser.parse_args()
+    #
+    # if args.option == 'deepcad':
+    #     OUTPUT = 'GeomDatasets/deepcad_parsed'
+    # elif args.option == 'abc':
+    #     OUTPUT = 'GeomDatasets/abc_parsed'
+    # else:
+    #     OUTPUT = 'GeomDatasets/furniture_parsed'
+    #
+    # step_dirs = load_steps(args.input)
+    # # for i in range(1, 10):
+    # #     process(step_dirs[i])
+    #
+    # process_with_option = partial(process, option=args.option)
+    # process_with_timeout_option = partial(process_with_timeout, process_with_option)
+    #
+    # with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
+    #     results = list(executor.map(process_with_timeout_option, step_dirs))
+
+    # main()
+
+    sample_pc()
+
+    # count_bspline_degree()
+
+
+def compute_max_loop_count_in_folder(folder: str) -> int:
+    """
+    统计给定 pkl 目录中“每个面环数（face_loop_count）”的最大值，用于确定
+    训练模型中 count 通道的 embedding/分类头上界（max_count+1）。
+
+    参数：
+    - folder: 存放 pkl 的目录路径（例如 data_process/GeomDatasets/deepcad_parsed）
+
+    返回：
+    - max_count: 整个数据集的“单面最大环数”。
+
+    说明：
+    - 不在此函数内做任何写文件或全局状态修改，仅返回统计结果，避免对主流程造成副作用。
+    - 推荐在完成预处理后由外部脚本或训练入口调用：
+      >>> from data_process.brep_process import compute_max_loop_count_in_folder
+      >>> mc = compute_max_loop_count_in_folder('data_process/GeomDatasets/deepcad_parsed')
+      >>> print('max_count =', mc)
+    """
+    files = load_data_with_prefix(folder, '.pkl')
+    max_cnt = 0
+    for file in tqdm(files):
+        with open(file, 'rb') as f:
+            data = pickle.load(f)
+        arr = data.get('face_loop_count', None)
+        if arr is None:
+            continue
+        if len(arr) == 0:
+            continue
+        m = int(np.max(arr))
+        if m > max_cnt:
+            max_cnt = m
+    return max_cnt
