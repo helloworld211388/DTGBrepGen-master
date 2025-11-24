@@ -6,7 +6,7 @@ import torch.multiprocessing as mp
 from argparse import Namespace
 from tqdm import tqdm
 from diffusers import DDPMScheduler, PNDMScheduler
-from model import FaceGeomTransformer, EdgeGeomTransformer, VertGeomTransformer, FaceBboxTransformer, FaceEdgeModel, EdgeVertModel
+from model import FaceGeomTransformer, EdgeGeomTransformer, VertGeomTransformer, FaceBboxTransformer, FaceEdgeModel, EdgeVertModel, FaceLoopModel
 from topology.topoGenerate import SeqGenerator
 from topology.transfer import faceVert_from_edgeVert, face_vert_trans, fef_from_faceEdge
 from utils import xe_mask, pad_zero, sort_bbox_multi, generate_random_string, make_mask, pad_and_stack, calculate_y
@@ -39,13 +39,15 @@ text2int = {'uncond':0,
 int2text = {v: k for k, v in text2int.items()}
 
 
-def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_data):
+def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_data, faceLoop_model: FaceLoopModel = None):
     """****************Brep Topology****************"""
     edgeVert_adj = []
     edgeFace_adj = []
     faceEdge_adj = []
     vertFace_adj = []
     fef_adj = []
+    loop_type_seqs = []
+    loop_count_seqs = []
 
     valid = 0
 
@@ -107,7 +109,26 @@ def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_da
             vf_adj = face_vert_trans(faceVert_adj=fv_adj)
             vertFace_adj.append(vf_adj)
             fef = fef_from_faceEdge(edgeFace_adj=ef_adj.cpu().numpy())
-            fef_adj.append(torch.from_numpy(fef).to(device))
+            fef_tensor = torch.from_numpy(fef).to(device)
+            fef_adj.append(fef_tensor)
+
+            # 若提供了面环模型，则基于该样本的面数 nf 采样一条面环序列
+            if faceLoop_model is not None:
+                nf_current = fef_tensor.shape[0]
+                # num_faces 为长度 1 的列表，class_label 取当前样本的类别（若有）
+                if class_label is not None:
+                    cls_i = class_label[[i]].to(device)
+                else:
+                    cls_i = None
+                type_seq_i, count_seq_i = faceLoop_model.sample(
+                    num_samples=1,
+                    num_faces=[nf_current],
+                    class_label=cls_i,
+                    max_steps=faceLoop_model.max_seq_length,
+                )
+                # 去掉 batch 维度，保存为 1D 序列，索引与 fef_adj / faceEdge_adj 的样本顺序一致
+                loop_type_seqs.append(type_seq_i[0].detach().cpu())
+                loop_count_seqs.append(count_seq_i[0].detach().cpu())
 
     if labels is not None:
         labels = [labels[i] for i in range(len(class_label)) if i not in fail_idx]
@@ -118,8 +139,18 @@ def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_da
     print("topo success:%d"%valid)
     print("topo false:%d"%len(fail_idx))
 
+    # 若使用了面环模型，则 loop_type_seqs / loop_count_seqs 已与成功样本一一对应，顺序与
+    # edgeVert_adj 等列表一致；将其 stack 成 batch 形式，形状约为 [b_valid, L]
+    if faceLoop_model is None or len(loop_type_seqs) == 0:
+        loop_type_seqs_out = None
+        loop_count_seqs_out = None
+    else:
+        loop_type_seqs_out = torch.stack(loop_type_seqs, dim=0)
+        loop_count_seqs_out = torch.stack(loop_count_seqs, dim=0)
+
     return {"edgeVert_adj": edgeVert_adj, "edgeFace_adj": edgeFace_adj, "faceEdge_adj": faceEdge_adj,
-            "vertFace_adj": vertFace_adj, "fef_adj": fef_adj, "class_label": labels, "point_data": point_data, "fail_idx": fail_idx}
+            "vertFace_adj": vertFace_adj, "fef_adj": fef_adj, "class_label": labels, "point_data": point_data,
+            "fail_idx": fail_idx, "loop_type_seq": loop_type_seqs_out, "loop_count_seq": loop_count_seqs_out}
 
 
 def get_faceBbox(fef_adj, model, pndm_scheduler, ddpm_scheduler, class_label, point_data):

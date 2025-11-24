@@ -2946,6 +2946,83 @@ class FaceLoopModel(nn.Module):
         count_logits = self.count_head(out)
         return type_logits, count_logits
 
+    def sample(self, num_samples, num_faces=None, class_label=None, max_steps=None):
+        """自回归采样一批面环序列。
+
+        Args:
+            num_samples: 采样的样本数量（batch 大小）。
+            num_faces: 长度为 batch 的一维张量或列表，记录每个样本的面数量；
+                       若不为 None，则当某个样本累计生成的 face_end(type=3) 数量
+                       >= num_faces[i] 时，视为该样本完成，后续位置保持为 PAD(0)。
+            class_label: 条件类别标签，形状为 [batch, 1] 或 None。
+            max_steps: 最长采样步数（序列长度上限），默认使用 self.max_seq_length。
+
+        Returns:
+            type_seq: [batch, L] 的整型张量，L=max_steps
+            count_seq: [batch, L] 的整型张量，L=max_steps
+        """
+
+        device = next(self.parameters()).device
+        bsz = num_samples
+        if max_steps is None:
+            max_steps = self.max_seq_length
+
+        # 初始化为 PAD(0)
+        type_seq = torch.zeros((bsz, max_steps), dtype=torch.long, device=device)
+        count_seq = torch.zeros((bsz, max_steps), dtype=torch.long, device=device)
+
+        # 记录每个样本是否已经完成（face_end 数达到指定面数）
+        finished = torch.zeros(bsz, dtype=torch.bool, device=device)
+        if num_faces is not None:
+            if not torch.is_tensor(num_faces):
+                num_faces = torch.tensor(num_faces, dtype=torch.long, device=device)
+            else:
+                num_faces = num_faces.to(device=device, dtype=torch.long)
+        face_end_counts = torch.zeros(bsz, dtype=torch.long, device=device)
+
+        # 循环自回归采样
+        for t in range(max_steps):
+            # 当前前缀长度为 t+1，只使用前缀部分参与计算
+            cur_type = type_seq[:, :t + 1]
+            cur_count = count_seq[:, :t + 1]
+            seq_mask = torch.ones((bsz, t + 1), dtype=torch.bool, device=device)
+
+            # 利用已有 forward（teacher forcing）获取当前位置的条件分布
+            type_logits, count_logits = self.forward(
+                type_seq=cur_type,
+                count_seq=cur_count,
+                seq_mask=seq_mask,
+                class_label=class_label
+            )
+            # 只取当前步（最后一个位置）的 logits
+            type_step = type_logits[:, -1, :]   # [b, type_classes]
+            count_step = count_logits[:, -1, :] # [b, count_classes]
+
+            # 对尚未完成的样本进行采样，已完成的样本保持 PAD
+            dist_type = torch.distributions.Categorical(logits=type_step)
+            next_type = dist_type.sample()
+            dist_count = torch.distributions.Categorical(logits=count_step)
+            next_count = dist_count.sample()
+
+            # 已完成样本后续位置全部置为 PAD(0)
+            next_type = next_type.masked_fill(finished, 0)
+            next_count = next_count.masked_fill(finished, 0)
+
+            type_seq[:, t] = next_type
+            count_seq[:, t] = next_count
+
+            # 更新 face_end 计数与完成标记
+            is_face_end = next_type.eq(3)
+            face_end_counts = face_end_counts + is_face_end.long()
+            if num_faces is not None:
+                finished = finished | (face_end_counts >= num_faces)
+
+            # 若全部样本均完成，提前结束
+            if finished.all():
+                break
+
+        return type_seq, count_seq
+
 
 class TopoEncoder(nn.Module):
     def __init__(self, input_dim=16, d_model=256, num_head=4, dim_feedforward=256, dropout=0.1, n_layers=4):
