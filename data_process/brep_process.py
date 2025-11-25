@@ -409,13 +409,39 @@ def compute_face_loops_occwl(face_dict):
     """
     使用 OCC/occwl 直接提取每个面的环信息（外环与内环），并构造全局的面环序列。
 
+    ========== 序列语义说明 ==========
+    我们为每个面的每个环（Loop/Wire）生成一个 token，最后追加一个面结束标记。
+    
+    - loop_type_seq: 环类型序列
+        0 = PAD（填充）
+        1 = 内环（inner loop）
+        2 = 外环（outer loop）
+        3 = 面结束标记（face_end）
+    
+    - loop_count_seq: 每个环包含的边数
+        对于 type=1 或 type=2 的环 token，count 表示该环包含的边数
+        对于 type=3（面结束）或 type=0（PAD），count = 0
+
+    ========== 示例 ==========
+    假设一个面有 3 个环：
+      - 1 个外环，包含 4 条边
+      - 2 个内环，分别包含 3 条边和 5 条边
+    
+    则该面生成的序列片段为：
+      loop_type_seq:  [2,     1,     1,     3    ]
+                       外环   内环1  内环2  面结束
+      loop_count_seq: [4,     3,     5,     0    ]
+                       4条边  3条边  5条边  无意义
+
+    多个面的序列会依次拼接，形成全局序列。
+
     参数：
     - face_dict: {face_idx: (surface_type, occwl_face)}，来自 face_edge_adj()，在 re-mapping 后的索引空间
 
     返回：
     - face_loop_count: np.ndarray[int]，长度为 nf，每个面包含的环总数（外环 + 内环）
-    - loop_type_seq: np.ndarray[int]，全局“面环序列”的类型通道（0=PAD, 1=内环, 2=外环, 3=面结束）
-    - loop_count_seq: np.ndarray[int]，全局“面环序列”的数量通道（面结束处 count=0，其余位置为当前面总环数）
+    - loop_type_seq: np.ndarray[int]，全局"面环序列"的类型通道
+    - loop_count_seq: np.ndarray[int]，全局"面环序列"的边数通道（每个环包含多少条边）
     """
 
     face_loop_count = []
@@ -435,55 +461,56 @@ def compute_face_loops_occwl(face_dict):
             outer_topo_wire = None
 
         # 2) 获取该面的所有环（occwl 的 wires() 会返回每个 Wire 的封装对象）
-        wires = occwl_face.wires()
+        wires = list(occwl_face.wires())
 
-        # 2.1) 基于 OuterWire 区分内外环（若 API 不可用/异常，退化为仅统计数量）
+        # 2.1) 基于 OuterWire 区分内外环，同时统计每个环的边数
+        outer_wire = None
         inner_wires = []
-        has_outer = False
+        
         if outer_topo_wire is not None and not outer_topo_wire.IsNull():
             for w in wires:
                 try:
                     if w.topods_shape().IsSame(outer_topo_wire):
-                        has_outer = True
+                        outer_wire = w
                     else:
                         inner_wires.append(w)
                 except Exception:
-                    # 防御式处理：若某个 wire 无法比较，则按 inner 计，不影响“是否存在内环/环数”的特征
+                    # 防御式处理：若某个 wire 无法比较，则按 inner 计
                     inner_wires.append(w)
         else:
-            # 若拿不到 OuterWire，则无法可靠区分；此时只保留数量级统计
-            inner_wires = list(wires)[1:] if len(wires) > 0 else []
-            has_outer = len(wires) > 0
+            # 若拿不到 OuterWire，则默认第一个为外环，其余为内环
+            if len(wires) > 0:
+                outer_wire = wires[0]
+                inner_wires = wires[1:]
 
-        cnt_total = (1 if has_outer else 0) + len(inner_wires)
+        cnt_total = (1 if outer_wire is not None else 0) + len(inner_wires)
         face_loop_count.append(cnt_total)
 
-        # 3) 将该面的环信息编码到序列中（按“类型内计数”的语义）：
-        #   - 若无环：仅写入面结束 (type=3, count=0)
-        #   - 若有外环：外环 token 记为 (type=2, count=1)
-        #   - 若有内环：每个内环 token 记为 (type=1, count=inner_cnt)，其中 inner_cnt = cnt_total - 1
-        #   - 面结束： (type=3, count=0)
+        # 3) 将该面的环信息编码到序列中
+        #    每个环 token 的 count 值 = 该环包含的边数
         if cnt_total <= 0:
+            # 无环的异常情况，仅写入面结束标记
             loop_type_seq.append(3)
             loop_count_seq.append(0)
             continue
 
-        inner_cnt = max(cnt_total - 1, 0)
+        # 3.1) 外环 token
+        if outer_wire is not None:
+            # 统计外环的边数
+            outer_edge_count = len(list(outer_wire.edges()))
+            loop_type_seq.append(2)  # type=2 表示外环
+            loop_count_seq.append(outer_edge_count)
 
-        if has_outer:
-            loop_type_seq.append(2)
-            loop_count_seq.append(1)
-        else:
-            # 非常规情况：无 outer；为了序列统一，可以跳过外环位，直接内环；
-            # 此种情况极少见且不影响“有无内环/数量”的特征。
-            pass
+        # 3.2) 内环 tokens
+        for inner_w in inner_wires:
+            # 统计该内环的边数
+            inner_edge_count = len(list(inner_w.edges()))
+            loop_type_seq.append(1)  # type=1 表示内环
+            loop_count_seq.append(inner_edge_count)
 
-        for _ in range(inner_cnt):
-            loop_type_seq.append(1)
-            loop_count_seq.append(inner_cnt)
-
-        loop_type_seq.append(3)
-        loop_count_seq.append(0)
+        # 3.3) 面结束标记
+        loop_type_seq.append(3)  # type=3 表示面结束
+        loop_count_seq.append(0)  # 面结束标记的 count 无意义，设为 0
 
     return (
         np.array(face_loop_count, dtype=np.int32),

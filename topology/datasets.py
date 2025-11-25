@@ -58,36 +58,6 @@ def assign_idx(faceEdge_adj, edgeFace_adj, edgeVert_adj, fef_adj):
     return faceEdge_adj, edgeFace_adj, edgeVert_adj, fef_adj
 
 
-def build_loop_sequences_from_counts(face_loop_count):
-    """
-    输入每个面的环总数（outer+inner），构造“全局面环序列”：
-    - type：0=PAD, 1=inner, 2=outer, 3=face_end
-    - count 语义（按类型内计数）：
-      * outer：count=1
-      * inner：count=该面的内环数量（即总环数-1）
-      * face_end：count=0
-    """
-    type_seq = []
-    count_seq = []
-    for cnt in face_loop_count:
-        if cnt <= 0:
-            type_seq.append(3)
-            count_seq.append(0)
-            continue
-        inner_cnt = max(int(cnt) - 1, 0)
-        # outer（固定 1）
-        type_seq.append(2)
-        count_seq.append(1)
-        # inner(s)（固定为内环数量）
-        for _ in range(inner_cnt):
-            type_seq.append(1)
-            count_seq.append(inner_cnt)
-        # face end
-        type_seq.append(3)
-        count_seq.append(0)
-    return np.array(type_seq, dtype=np.int32), np.array(count_seq, dtype=np.int32)
-
-
 def compute_topoSeq(faceEdge_adj, edgeVert_adj):
 
     nv = edgeVert_adj.max() + 1
@@ -198,17 +168,13 @@ def create_topo_datasets(data_type='train', option='deepcad'):
             data['edgeVert_adj'] = edgeVert_adj
             data['fef_adj'] = fef_adj
 
-            # 若上游 pkl 含有面环统计，则对齐新的面顺序并生成“面环序列”
+            # 若上游 pkl 含有面环序列，直接使用（已在 brep_process 中按新语义生成）
+            # 注意：loop_count_seq 现在存储的是每个环包含的边数，而非环的数量
+            if 'loop_type_seq' in datas and 'loop_count_seq' in datas:
+                data['loop_type_seq'] = np.array(datas['loop_type_seq'], dtype=np.int32)
+                data['loop_count_seq'] = np.array(datas['loop_count_seq'], dtype=np.int32)
             if 'face_loop_count' in datas:
-                # 与 assign_idx 中相同的面排序（按每面边数）
-                num_edges_per_face = np.array([len(edges) for edges in datas['faceEdge_adj']])
-                sorted_face_ids = np.argsort(num_edges_per_face)
-                # 重排环统计
-                face_loop_cnt = np.array(datas['face_loop_count'])[sorted_face_ids]
-                loop_type_seq, loop_count_seq = build_loop_sequences_from_counts(face_loop_cnt)
-                data['face_loop_count'] = face_loop_cnt.astype(np.int32)
-                data['loop_type_seq'] = loop_type_seq
-                data['loop_count_seq'] = loop_count_seq
+                data['face_loop_count'] = np.array(datas['face_loop_count'], dtype=np.int32)
 
             os.makedirs(os.path.join('data_process/TopoDatasets/furniture', data_type), exist_ok=True)
             with open(os.path.join('data_process/TopoDatasets/furniture', data_type, data['name'] + '.pkl'), 'wb') as f:
@@ -230,14 +196,12 @@ def create_topo_datasets(data_type='train', option='deepcad'):
             data['fef_adj'] = fef_adj
             data['pc'] = datas['pc']
 
+            # 若上游 pkl 含有面环序列，直接使用（已在 brep_process 中按新语义生成）
+            if 'loop_type_seq' in datas and 'loop_count_seq' in datas:
+                data['loop_type_seq'] = np.array(datas['loop_type_seq'], dtype=np.int32)
+                data['loop_count_seq'] = np.array(datas['loop_count_seq'], dtype=np.int32)
             if 'face_loop_count' in datas:
-                num_edges_per_face = np.array([len(edges) for edges in datas['faceEdge_adj']])
-                sorted_face_ids = np.argsort(num_edges_per_face)
-                face_loop_cnt = np.array(datas['face_loop_count'])[sorted_face_ids]
-                loop_type_seq, loop_count_seq = build_loop_sequences_from_counts(face_loop_cnt)
-                data['face_loop_count'] = face_loop_cnt.astype(np.int32)
-                data['loop_type_seq'] = loop_type_seq
-                data['loop_count_seq'] = loop_count_seq
+                data['face_loop_count'] = np.array(datas['face_loop_count'], dtype=np.int32)
 
             os.makedirs(os.path.join('data_process/TopoDatasets/deepcad', data_type, path.split('/')[-2]), exist_ok=True)
             with open(os.path.join('data_process/TopoDatasets/deepcad', data_type,  path.split('/')[-2], data['name']+'.pkl'), 'wb') as f:
@@ -259,14 +223,12 @@ def create_topo_datasets(data_type='train', option='deepcad'):
             data['edgeVert_adj'] = edgeVert_adj
             data['fef_adj'] = fef_adj
 
+            # 若上游 pkl 含有面环序列，直接使用（已在 brep_process 中按新语义生成）
+            if 'loop_type_seq' in datas and 'loop_count_seq' in datas:
+                data['loop_type_seq'] = np.array(datas['loop_type_seq'], dtype=np.int32)
+                data['loop_count_seq'] = np.array(datas['loop_count_seq'], dtype=np.int32)
             if 'face_loop_count' in datas:
-                num_edges_per_face = np.array([len(edges) for edges in datas['faceEdge_adj']])
-                sorted_face_ids = np.argsort(num_edges_per_face)
-                face_loop_cnt = np.array(datas['face_loop_count'])[sorted_face_ids]
-                loop_type_seq, loop_count_seq = build_loop_sequences_from_counts(face_loop_cnt)
-                data['face_loop_count'] = face_loop_cnt.astype(np.int32)
-                data['loop_type_seq'] = loop_type_seq
-                data['loop_count_seq'] = loop_count_seq
+                data['face_loop_count'] = np.array(datas['face_loop_count'], dtype=np.int32)
 
             os.makedirs(os.path.join('data_process/TopoDatasets/abc', data_type, path.split('/')[-2]), exist_ok=True)
             with open(os.path.join('data_process/TopoDatasets/abc', data_type,  path.split('/')[-2], data['name']+'.pkl'), 'wb') as f:
@@ -289,25 +251,47 @@ def create_topo_datasets(data_type='train', option='deepcad'):
 
 
 class FaceLoopDataset(torch.utils.data.Dataset):
+    """
+    面环序列数据集，用于训练 FaceLoopModel。
+    
+    ========== 数据格式说明 ==========
+    每个样本包含两个序列：
+    - loop_type_seq: 环类型序列
+        0 = PAD（填充）
+        1 = 内环（inner loop）
+        2 = 外环（outer loop）
+        3 = 面结束标记（face_end）
+    
+    - loop_count_seq: 每个环包含的边数
+        对于 type=1 或 type=2 的环 token，count 表示该环包含的边数
+        对于 type=3（面结束）或 type=0（PAD），count = 0
+    
+    ========== 示例 ==========
+    假设一个 B-rep 模型有 2 个面：
+      - 面0：1个外环(4条边) + 1个内环(3条边)
+      - 面1：1个外环(6条边)
+    
+    则全局序列为：
+      loop_type_seq:  [2, 1, 3, 2, 3, 0, 0, ...]  （后面用0填充）
+      loop_count_seq: [4, 3, 0, 6, 0, 0, 0, ...]  （后面用0填充）
+    """
+
     def __init__(self, path, args):
         self.data = load_data_with_prefix(path, '.pkl')
         self.max_seq_length = args.max_seq_length
         self.use_cf = getattr(args, 'use_cf', False)
 
-        # 统计 count 类别上界（max_count），用于后续模型输出头维度
-        max_cnt = 0
+        # 统计 count 类别上界（即单个环最大边数），用于模型 count 输出头维度
+        max_edge_per_loop = 0
         for file in self.data:
             with open(file, 'rb') as f:
                 d = pickle.load(f)
-            if 'face_loop_count' in d:
-                arr = np.array(d['face_loop_count'])
-                if arr.size > 0:
-                    max_cnt = max(max_cnt, int(arr.max()))
-            elif 'loop_count_seq' in d:
+            if 'loop_count_seq' in d:
                 arr = np.array(d['loop_count_seq'])
                 if arr.size > 0:
-                    max_cnt = max(max_cnt, int(arr.max()))
-        self.count_classes = max_cnt + 1  # 包含 0（PAD/结束）
+                    max_edge_per_loop = max(max_edge_per_loop, int(arr.max()))
+        # count_classes 需要覆盖 0 到 max_edge_per_loop（包含 0 用于 PAD/面结束）
+        self.count_classes = max_edge_per_loop + 1
 
     def __len__(self):
         return len(self.data)

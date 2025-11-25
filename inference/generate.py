@@ -40,14 +40,69 @@ int2text = {v: k for k, v in text2int.items()}
 
 
 def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_data, faceLoop_model: FaceLoopModel = None):
-    """****************Brep Topology****************"""
-    edgeVert_adj = []
-    edgeFace_adj = []
-    faceEdge_adj = []
-    vertFace_adj = []
-    fef_adj = []
-    loop_type_seqs = []
-    loop_count_seqs = []
+    """
+    生成 B-rep 拓扑结构，包括面-边、边-顶点邻接关系，以及可选的面环序列。
+    
+    ========== 功能说明 ==========
+    1. 使用 faceEdge_model 采样面-面邻接矩阵（每对面之间共享多少条边）
+    2. 使用 edgeVert_model 采样边-顶点邻接关系
+    3. 若提供 faceLoop_model，则为每个面采样环序列（环类型 + 每个环的边数）
+    
+    ========== 面环序列说明 ==========
+    面环模型 (faceLoop_model) 采样生成两个序列：
+    - loop_type_seq: 环类型序列
+        0 = PAD（填充）
+        1 = 内环（inner loop）
+        2 = 外环（outer loop）  
+        3 = 面结束标记（face_end）
+    
+    - loop_count_seq: 每个环包含的边数
+        对于 type=1 或 type=2 的环 token，count 表示该环包含的边数
+        对于 type=3（面结束）或 type=0（PAD），count = 0
+    
+    ========== 示例 ==========
+    假设生成了一个有 2 个面的 B-rep：
+      - 面0：1个外环(4条边) + 1个内环(3条边)
+      - 面1：1个外环(6条边)
+    
+    则采样得到的序列为：
+      loop_type_seq:  [2, 1, 3, 2, 3, 0, 0, ...]
+                       │  │  │  │  │
+                       │  │  │  │  └─ 面1结束
+                       │  │  │  └──── 面1外环(6条边)
+                       │  │  └─────── 面0结束
+                       │  └────────── 面0内环(3条边)
+                       └───────────── 面0外环(4条边)
+      
+      loop_count_seq: [4, 3, 0, 6, 0, 0, 0, ...]
+    
+    参数：
+        batch: 采样数量
+        faceEdge_model: 面-边拓扑模型
+        edgeVert_model: 边-顶点拓扑模型
+        device: 计算设备
+        labels: 类别标签列表（可选）
+        point_data: 点云条件数据（可选）
+        faceLoop_model: 面环序列模型（可选）
+    
+    返回：
+        字典，包含：
+        - edgeVert_adj: 边-顶点邻接 [ne, 2]
+        - edgeFace_adj: 边-面邻接 [ne, 2]
+        - faceEdge_adj: 面-边邻接 List[List[int]]
+        - vertFace_adj: 顶点-面邻接
+        - fef_adj: 面-边-面邻接矩阵
+        - loop_type_seq: 环类型序列 [b, L]（若使用面环模型）
+        - loop_count_seq: 环边数序列 [b, L]（若使用面环模型）
+    """
+    # ========== 初始化输出列表 ==========
+    edgeVert_adj = []    # 边-顶点邻接关系
+    edgeFace_adj = []    # 边-面邻接关系
+    faceEdge_adj = []    # 面-边邻接关系
+    vertFace_adj = []    # 顶点-面邻接关系
+    fef_adj = []         # 面-边-面邻接矩阵
+    loop_type_seqs = []  # 环类型序列（0=PAD, 1=内环, 2=外环, 3=面结束）
+    loop_count_seqs = [] # 环边数序列（每个环包含的边数，面结束和PAD为0）
 
     valid = 0
 
@@ -59,42 +114,44 @@ def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_da
 
     with torch.no_grad():
 
-        adj_batch = faceEdge_model.sample(num_samples=batch, class_label=class_label, point_data=point_data)               # b*nf*nf
+        # ========== 第一步：采样面-面邻接矩阵 ==========
+        # adj_batch[i][j][k] 表示第 i 个样本中面 j 和面 k 之间共享的边数
+        adj_batch = faceEdge_model.sample(num_samples=batch, class_label=class_label, point_data=point_data)  # b*nf*nf
 
         for i in tqdm(range(batch)):
-            adj = adj_batch[i]                                                                     # nf*nf
+            adj = adj_batch[i]                                                  # nf*nf
             non_zero_mask = torch.any(adj != 0, dim=1)
-            adj = adj[non_zero_mask][:, non_zero_mask]                                             # nf*nf
-            edge_counts = torch.sum(adj, dim=1)                                                    # nf
+            adj = adj[non_zero_mask][:, non_zero_mask]                          # nf*nf（去除空面）
+            edge_counts = torch.sum(adj, dim=1)                                 # nf（每个面的边数）
             if edge_counts.max() > edgeVert_model.max_edge:
                 fail_idx.append(i)
                 continue
-            sorted_ids = torch.argsort(edge_counts)                                                # nf
+            sorted_ids = torch.argsort(edge_counts)                             # nf（按边数排序）
             adj = adj[sorted_ids][:, sorted_ids]
             edge_indices = torch.triu(adj, diagonal=1).nonzero(as_tuple=False)
             num_edges = adj[edge_indices[:, 0], edge_indices[:, 1]]
-            ef_adj = edge_indices.repeat_interleave(num_edges, dim=0)                              # ne*2
+            ef_adj = edge_indices.repeat_interleave(num_edges, dim=0)           # ne*2（边-面邻接）
             share_id = calculate_y(ef_adj)
             point_data_item = None
             if point_data is not None:
                 point_data_item = point_data[i]
                 point_data_item = point_data_item.unsqueeze(0)
 
-            # save encoder information
+            # ========== 第二步：采样边-顶点邻接关系 ==========
+            # 保存编码器信息用于自回归采样
             edgeVert_model.save_cache(edgeFace_adj=ef_adj.unsqueeze(0),
                                       edge_mask=torch.ones((1, ef_adj.shape[0]), device=device, dtype=torch.bool),
                                       share_id=share_id,
                                       class_label=class_label[[i]] if class_label is not None else None,
                                       point_data=point_data_item)
+            # 尝试多次采样，直到成功或达到最大尝试次数
             for try_time in range(10):
                 generator = SeqGenerator(ef_adj.cpu().numpy())
                 if generator.generate(edgeVert_model, class_label[[i]] if class_label is not None else None, point_data_item):
-                    # print("Construct Brep Topology succeed at time %d!" % try_time)
                     edgeVert_model.clear_cache()
                     valid += 1
                     break
             else:
-                # print("Construct Brep Topology Failed!")
                 edgeVert_model.clear_cache()
                 fail_idx.append(i)
                 continue
@@ -102,6 +159,7 @@ def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_da
             ev_adj = generator.edgeVert_adj
             fe_adj = generator.faceEdge_adj
 
+            # ========== 保存拓扑结果 ==========
             edgeVert_adj.append(torch.from_numpy(ev_adj).to(device))
             edgeFace_adj.append(ef_adj)
             faceEdge_adj.append(fe_adj)
@@ -112,35 +170,38 @@ def get_topology(batch, faceEdge_model, edgeVert_model, device, labels, point_da
             fef_tensor = torch.from_numpy(fef).to(device)
             fef_adj.append(fef_tensor)
 
+            # ========== 第三步：采样面环序列（可选） ==========
             # 若提供了面环模型，则基于该样本的面数 nf 采样一条面环序列
+            # 序列包含每个面的环信息：环类型（外环/内环）+ 每个环的边数
             if faceLoop_model is not None:
-                nf_current = fef_tensor.shape[0]
-                # num_faces 为长度 1 的列表，class_label 取当前样本的类别（若有）
+                nf_current = fef_tensor.shape[0]  # 当前样本的面数
                 if class_label is not None:
                     cls_i = class_label[[i]].to(device)
                 else:
                     cls_i = None
+                # 采样面环序列
                 type_seq_i, count_seq_i = faceLoop_model.sample(
                     num_samples=1,
-                    num_faces=[nf_current],
+                    num_faces=[nf_current],  # 面数用于控制何时停止采样
                     class_label=cls_i,
                     max_steps=faceLoop_model.max_seq_length,
                 )
-                # 去掉 batch 维度，保存为 1D 序列，索引与 fef_adj / faceEdge_adj 的样本顺序一致
+                # 保存采样结果（去掉 batch 维度）
                 loop_type_seqs.append(type_seq_i[0].detach().cpu())
                 loop_count_seqs.append(count_seq_i[0].detach().cpu())
 
+    # ========== 过滤失败样本的标签和点云 ==========
     if labels is not None:
         labels = [labels[i] for i in range(len(class_label)) if i not in fail_idx]
 
     if point_data is not None:
         point_data = [point_data[i] for i in range(len(point_data)) if i not in fail_idx]
 
-    print("topo success:%d"%valid)
-    print("topo false:%d"%len(fail_idx))
+    print("拓扑生成成功: %d 个" % valid)
+    print("拓扑生成失败: %d 个" % len(fail_idx))
 
-    # 若使用了面环模型，则 loop_type_seqs / loop_count_seqs 已与成功样本一一对应，顺序与
-    # edgeVert_adj 等列表一致；将其 stack 成 batch 形式，形状约为 [b_valid, L]
+    # ========== 整理面环序列输出 ==========
+    # 将各样本的面环序列 stack 成 batch 形式 [b_valid, L]
     if faceLoop_model is None or len(loop_type_seqs) == 0:
         loop_type_seqs_out = None
         loop_count_seqs_out = None
